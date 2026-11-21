@@ -24,13 +24,20 @@ No CDP endpoint is part of P1. The runtime does not connect or reconnect per act
 
 ## Idle lifecycle
 
-`BROWSER_CONTROL_IDLE_TIMEOUT_MS` defaults to 30 minutes; zero, negative, invalid, or values above
+`BROWSER_CONTROL_IDLE_TIMEOUT_MS` defaults to 60 minutes on macOS and 30 minutes elsewhere; zero, negative, invalid, or values above
 `2147483647` disable recycling. Browser operations count as active from entry through
 completion, including lazy launch and page creation, not only `browser_batch`.
 Status/health probes neither launch Chrome nor extend the idle deadline. Page
-navigation and close events extend the deadline.
+open, navigation and close events extend the deadline.
 
-On expiry, only a context with no pages or exclusively empty `about:blank` pages
+On macOS, the single runtime timer trims excess tabs without closing or restarting
+the context. It keeps the existing first nonblank page, falling back to the first
+existing blank page. Zero or one pages require no action. The retained page is
+never reloaded. The runtime serializes tab closes with browser operations and checks
+for new activity between closures. This does not detect per-tab manual use or
+preserve unsaved state in a closed tab.
+
+On other platforms, only a context with no pages or exclusively empty `about:blank` pages
 can close. Other URLs are preserved without site-specific heuristics. Blank pages
 with DOM content are also preserved; a bounded check failure keeps Chrome open and
 retries after the configured delay. Eligibility is checked again after asynchronous

@@ -29,20 +29,22 @@ There is no browser-agent fallback, Playwright CLI path, CDP reconnect loop, int
 
 Browser startup is lazy. `browser_batch` is the normal interaction path.
 
-## Idle browser recycling
+## Idle browser maintenance
 
-By default, the dedicated browser closes after 30 minutes without browser operations
-or page navigation/close events, but only when there are no pages or every page is
-an empty `about:blank`. Any other URL, or DOM content injected into a blank page,
-keeps the context open. Business pages are never closed merely because tools have
-not been called recently.
+On macOS, after 60 minutes without a browser-control operation or browser page
+open/navigation/close event, the runtime closes excess tabs and keeps the first
+existing nonblank page, or the first existing blank page if all are blank. It
+does not reload the retained page, start or stop Chrome, or create a page when the
+context has none. The retained page keeps its ID and aliases. Closed pages may
+lose unsaved state; this is a browser-wide timer, not a measure of per-tab
+mouse/keyboard activity.
 
-The controller stays alive and the profile is retained. The next browser operation
-starts Chrome automatically. Existing tools and Agent steps do not change; blank
-page ids and aliases must be reacquired after recycling, as after a context reset.
+Other platforms retain the 30-minute policy: only a context with no pages or
+with exclusively empty `about:blank` pages can close, preserving the profile.
+The next browser operation starts Chrome again on those platforms.
 
 Set `BROWSER_CONTROL_IDLE_TIMEOUT_MS` in the service environment to change the delay
-(default `1800000`); set it to `0` to disable recycling. Negative, invalid, or values exceeding the Node timer limit
+(default `3600000` on macOS and `1800000` elsewhere); set it to `0` to disable idle maintenance. Negative, invalid, or values exceeding the Node timer limit
 (`2147483647` milliseconds) also disable it. Restart the controller to apply configuration/code changes only
 at a safe task boundary, since a service restart closes existing pages.
 
@@ -50,6 +52,7 @@ For isolated real-Chrome acceptance (temporary profile, no production pages):
 
 ```bash
 npm run test:idle-browser
+BROWSER_CONTROL_TEST_HEADLESS=0 npm run test:idle-pruning
 ```
 
 ## Development

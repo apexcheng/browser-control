@@ -13,7 +13,7 @@ process.env.BROWSER_CONTROL_RUNTIME_DIR = path.join(root, "runtime");
 process.env.BROWSER_CONTROL_ARTIFACT_DIR = path.join(root, "artifacts");
 process.env.BROWSER_CONTROL_HEADLESS = "1";
 const { BrowserRuntime } = await import("../src/runtime.js");
-const runtime = new BrowserRuntime(200);
+const runtime = new BrowserRuntime(200, "recycle-empty");
 let disabledRuntime: InstanceType<typeof BrowserRuntime> | undefined;
 const server = http.createServer((_req, res) => {
   res.writeHead(200, { "content-type": "text/html; charset=utf-8" });

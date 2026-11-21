@@ -6,7 +6,7 @@ const idleMs = 30_000;
 
 function setup(t: TestContext, urls: string[] = ["about:blank"], timeoutMs = idleMs) {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 10_000 });
-  const runtime = new BrowserRuntime(timeoutMs) as any;
+  const runtime = new BrowserRuntime(timeoutMs, "recycle-empty") as any;
   const pages = urls.map((url) => ({
     url: () => url,
     isClosed: () => false,

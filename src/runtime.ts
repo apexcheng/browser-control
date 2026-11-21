@@ -52,12 +52,16 @@ export class BrowserRuntime {
   private activityGeneration = 0;
   private readonly activityPages = new WeakSet<Page>();
   private idleTimer?: NodeJS.Timeout;
-  private idleRecycling?: Promise<void>;
+  private idleMaintenance?: Promise<void>;
+  private idleClosingPage?: Page;
   private contextClosing?: Promise<void>;
   private releasingOwner?: Promise<void>;
   private shuttingDown = false;
 
-  constructor(private readonly idleTimeoutMs = config.idleTimeoutMs) {}
+  constructor(
+    private readonly idleTimeoutMs = config.idleTimeoutMs,
+    private readonly idlePolicy = process.platform === "darwin" ? "keep-one" : "recycle-empty",
+  ) {}
 
   async status() {
     return {
@@ -288,7 +292,7 @@ export class BrowserRuntime {
   }
 
   async shutdown() {
-    if (this.idleRecycling) await this.idleRecycling.catch(() => undefined);
+    if (this.idleMaintenance) await this.idleMaintenance.catch(() => undefined);
     if (this.activeOperations > 0) throw new Error("Cannot shutdown while a browser operation is running");
     this.beginContextMutation("shutdown");
     this.shuttingDown = true;
@@ -305,8 +309,8 @@ export class BrowserRuntime {
     this.activeOperations += 1;
     this.noteActivity();
     try {
-      // A request arriving during graceful close waits, then lazily starts Chrome.
-      if (this.idleRecycling) await this.idleRecycling.catch(() => undefined);
+      // A request waits for the in-progress idle cleanup and interrupts any remaining tab closes.
+      if (this.idleMaintenance) await this.idleMaintenance.catch(() => undefined);
       return await operation();
     } finally {
       this.activeOperations -= 1;
@@ -325,27 +329,27 @@ export class BrowserRuntime {
     this.scheduleIdleCheck();
   }
 
-  private scheduleIdleCheck() {
+  private scheduleIdleCheck(minDelayMs = 1) {
     this.clearIdleTimer();
     if (!(this.idleTimeoutMs > 0) || this.shuttingDown || !this.context
-      || this.activeOperations > 0 || this.idleRecycling) return;
-    const remaining = Math.max(1, this.idleTimeoutMs - (Date.now() - this.lastActivityAt));
+      || this.activeOperations > 0 || this.idleMaintenance) return;
+    const remaining = Math.max(minDelayMs, this.idleTimeoutMs - (Date.now() - this.lastActivityAt));
     this.idleTimer = setTimeout(() => {
       this.idleTimer = undefined;
-      const recycling = this.recycleIdleContext();
-      this.idleRecycling = recycling;
-      void recycling.catch((error) => {
-        this.lastActivityAt = Date.now();
-        console.warn("Idle browser recycling skipped:", errorText(error));
+      const maintenance = this.maintainIdleBrowser();
+      this.idleMaintenance = maintenance;
+      void maintenance.catch(() => {
+        console.warn("Idle browser maintenance could not finish");
       }).finally(() => {
-        this.idleRecycling = undefined;
-        this.scheduleIdleCheck();
+        this.idleMaintenance = undefined;
+        // A no-op or blocked sweep must not immediately retry an expired deadline.
+        this.scheduleIdleCheck(this.idleTimeoutMs);
       });
     }, remaining);
     this.idleTimer.unref();
   }
 
-  private async recycleIdleContext() {
+  private async maintainIdleBrowser() {
     const context = this.context;
     const activityAt = this.lastActivityAt;
     const generation = this.activityGeneration;
@@ -353,30 +357,47 @@ export class BrowserRuntime {
       || this.busyPages.size > 0 || this.mutatingPages.size > 0 || this.pendingVisualActions.size > 0
       || Date.now() - activityAt < this.idleTimeoutMs) return;
 
-    const pages = context.pages();
-    // Never infer that an arbitrary URL is idle or safe to close.
-    if (pages.some((page) => page.url() !== "about:blank")) {
-      this.lastActivityAt = Date.now();
+    if (this.idlePolicy === "recycle-empty") {
+      // Preserve the existing empty-context policy on other platforms.
+      const pages = context.pages();
+      if (pages.some((page) => page.url() !== "about:blank")) return;
+      const empty = await withTimeout(Promise.all(pages.map((page) => page.evaluate(() => (
+        document.head.children.length === 0
+        && [...document.body.childNodes].every((node) => (
+          node.nodeType === Node.TEXT_NODE && !node.textContent?.trim()
+        ))
+      )))), 1_000, "Blank-page check timed out");
+      if (empty.some((value) => !value) || this.activeOperations > 0
+        || this.activityGeneration !== generation || this.context !== context
+        || context.pages().length !== pages.length
+        || pages.some((page) => page.isClosed() || page.url() !== "about:blank")) return;
+      this.beginContextMutation("idle recycling");
+      try {
+        await this.stopContext();
+        console.log("Idle dedicated browser closed; persistent profile retained");
+      } finally {
+        this.contextMutation = false;
+      }
       return;
     }
-    const empty = await withTimeout(Promise.all(pages.map((page) => page.evaluate(() => (
-      document.head.children.length === 0
-      && [...document.body.childNodes].every((node) => (
-        node.nodeType === Node.TEXT_NODE && !node.textContent?.trim()
-      ))
-    )))), 1_000, "Blank-page check timed out");
-    if (empty.some((value) => !value)) {
-      this.lastActivityAt = Date.now();
-      return;
-    }
-    // Page events and new requests can arrive while the DOM checks are awaited.
-    if (this.activeOperations > 0 || this.activityGeneration !== generation || this.context !== context
-      || context.pages().length !== pages.length
-      || pages.some((page) => page.isClosed() || page.url() !== "about:blank")) return;
-    this.beginContextMutation("idle recycling");
+
+    const pages = context.pages().filter((page) => !page.isClosed());
+    if (pages.length < 2) return;
+    // Keep an original business page when possible, not Chrome's initial blank tab.
+    const retained = pages.find((page) => page.url() !== "about:blank") ?? pages[0];
+    this.beginContextMutation("idle tab cleanup");
     try {
-      await this.stopContext();
-      console.log("Idle dedicated browser closed; persistent profile retained");
+      for (const page of pages) {
+        if (this.activeOperations > 0 || this.activityGeneration !== generation
+          || this.context !== context || retained.isClosed()) break;
+        if (page === retained || page.isClosed()) continue;
+        this.idleClosingPage = page;
+        try {
+          await page.close({ runBeforeUnload: false });
+        } finally {
+          this.idleClosingPage = undefined;
+        }
+      }
     } finally {
       this.contextMutation = false;
     }
@@ -442,7 +463,10 @@ export class BrowserRuntime {
       this.pages.reset();
       this.diagnostics.reset();
       for (const page of context.pages()) this.attachPage(page);
-      context.on("page", (page) => this.attachPage(page));
+      context.on("page", (page) => {
+        this.attachPage(page);
+        this.noteActivity();
+      });
       context.once("close", () => {
         if (this.context === context) this.context = undefined;
         this.pages.reset();
@@ -462,7 +486,9 @@ export class BrowserRuntime {
     if (!this.activityPages.has(page)) {
       this.activityPages.add(page);
       page.on("framenavigated", () => this.noteActivity());
-      page.once("close", () => this.noteActivity());
+      page.once("close", () => {
+        if (this.idleClosingPage !== page) this.noteActivity();
+      });
     }
     return id;
   }
