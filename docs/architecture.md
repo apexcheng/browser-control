@@ -86,6 +86,7 @@ There are no single-action click/fill/evaluate tools and no start/stop/page-use 
 - `count`
 - `evaluate`
 - `screenshot`
+- `visual_inspect` (`components` / `layout`)
 - `dialog`
 - `wait_response`
 - `network_log` (`clear` / `read`)
@@ -100,6 +101,30 @@ Targets are a thin mapping to Playwright native locators: selector strings plus 
 Each batch has a total timeout and each step has an effective timeout capped by the remaining batch budget. `stop_on_error` defaults to true. Results contain per-step duration/value/error and `failed_step` when applicable.
 
 `evaluate` executes only in the page JavaScript context. It never runs JavaScript in the Node controller process.
+
+### Visual inspection
+
+`visual_inspect` reads the current rendered DOM in the existing page. Use it for component geometry, computed styles, typography and layout analysis instead of writing a custom `evaluate` expression. It is a `browser_batch` action, not a separate MCP tool; it does not create a screenshot, navigate, or open another browser.
+
+Example action: `{"op":"visual_inspect","mode":"components","selector":".card","max_matches":3}`.
+
+| Parameter | Default | Meaning |
+| --- | --- | --- |
+| `selector` | required | CSS selector in the main document, 1–500 characters; no `frame` or locator object parameter |
+| `mode` | `components` | `components` inspects matching elements; `layout` inspects the first matching element and its descendants |
+| `max_matches` | `6` | Component results, 1–20 |
+| `max_depth` | `3` | Layout traversal depth, 0–8 (root is depth 0) |
+| `max_nodes` | `80` | Layout node limit, 1–300 |
+| `include_text` | `false` | Include bounded text excerpts; opt in only when needed |
+| `include_platform_fonts` | `false` | Component mode only: inspect actual rendered fonts using a temporary CDP session on the existing context |
+| `timeout_ms` | batch/action default | Optional positive integer up to 60,000, capped by the remaining batch budget |
+
+The schema also accepts an optional `name` (1–80 ASCII letters, digits, dots, underscores or hyphens), but the current implementation does not use it or save a named artifact.
+
+- `components` returns `kind`, `url`, `selector`, total `matches`, `viewport` (width, height, DPR) and bounded `elements` containing tag, ID, classes, role, viewport-relative bounds in CSS pixels, computed styles, pseudo-element styles and child summaries. Optional platform font results include family, custom-font flag and glyph count; font-inspection failures may produce `warnings`. Zero matches returns an empty element list.
+- `layout` returns `kind`, `url`, `selector`, `root`, `nodes` and `truncated`. The tree contains geometry, layout styles, optional text and scroll offsets; traversal is breadth-first, bounded by depth and node count, and skips hidden descendants. No matching root returns `root: null` and `nodes: 0`.
+
+HTTP(S) result URLs omit query strings and fragments; non-HTTP URLs are redacted, and component computed styles omit resource URL values. Prefer a narrow selector, inspect only the needed region, and use `screenshot` separately when pixel-level evidence is required.
 
 ## Reset semantics
 
