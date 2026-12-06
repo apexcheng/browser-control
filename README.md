@@ -31,28 +31,34 @@ Browser startup is lazy. `browser_batch` is the normal interaction path.
 
 ## Idle browser maintenance
 
-On macOS, after 60 minutes without a browser-control operation or browser page
-open/navigation/close event, the runtime closes excess tabs and keeps the first
-existing nonblank page, or the first existing blank page if all are blank. It
-does not reload the retained page, start or stop Chrome, or create a page when the
-context has none. The retained page keeps its ID and aliases. Closed pages may
-lose unsaved state; this is a browser-wide timer, not a measure of per-tab
-mouse/keyboard activity.
+Windows and macOS use the same per-page idle timeout: 30 minutes by default.
+Page creation, main-frame navigation and targeted browser operations refresh only
+that page's timestamp; background iframe navigation and status/list probes do not.
+A busy page is never pruned; unrelated idle pages remain eligible during batches.
+The runtime closes eligible pages oldest first, retaining at least one existing
+page. It never restarts Chrome or deletes the persistent profile for idle cleanup.
 
-Other platforms retain the 30-minute policy: only a context with no pages or
-with exclusively empty `about:blank` pages can close, preserving the profile.
-The next browser operation starts Chrome again on those platforms.
+Common authentication routes are automatically excluded until navigation leaves
+the route. For other interactive login/verification steps, use `page_alias`
+with `idle_protected: true` and release it with `idle_protected: false` after
+the user finishes (using the same alias). Explicit protection lasts until released
+or the page is closed. This is not a detector of arbitrary manual activity or
+unsaved forms; closed tabs can lose unsaved state. Use explicit protection for
+pages that must remain open.
 
-Set `BROWSER_CONTROL_IDLE_TIMEOUT_MS` in the service environment to change the delay
-(default `3600000` on macOS and `1800000` elsewhere); set it to `0` to disable idle maintenance. Negative, invalid, or values exceeding the Node timer limit
-(`2147483647` milliseconds) also disable it. Restart the controller to apply configuration/code changes only
-at a safe task boundary, since a service restart closes existing pages.
+`browser_status` reports `idle_timeout_ms` and each page's `last_activity_at`
+(UTC), `idle_ms`, `idle_protected` and `busy`.
 
-For isolated real-Chrome acceptance (temporary profile, no production pages):
+Set `BROWSER_CONTROL_IDLE_TIMEOUT_MS` in the service environment to override
+the default (`1800000`); set it to `0` to disable idle maintenance. Negative,
+invalid, or values exceeding the Node timer limit (`2147483647` milliseconds)
+also disable it. Restart the controller at a safe task boundary to apply changes.
+
+Isolated real-Chrome acceptance (temporary profile, no production pages):
 
 ```bash
 npm run test:idle-browser
-BROWSER_CONTROL_TEST_HEADLESS=0 npm run test:idle-pruning
+npm run test:idle-pruning
 ```
 
 ## Development

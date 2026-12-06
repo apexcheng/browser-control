@@ -13,7 +13,7 @@ process.env.BROWSER_CONTROL_RUNTIME_DIR = path.join(root, "runtime");
 process.env.BROWSER_CONTROL_ARTIFACT_DIR = path.join(root, "artifacts");
 process.env.BROWSER_CONTROL_HEADLESS = "1";
 const { BrowserRuntime } = await import("../src/runtime.js");
-const runtime = new BrowserRuntime(200, "recycle-empty");
+const runtime = new BrowserRuntime(1000);
 let disabledRuntime: InstanceType<typeof BrowserRuntime> | undefined;
 const server = http.createServer((_req, res) => {
   res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
@@ -24,14 +24,6 @@ const address = server.address();
 assert.ok(address && typeof address !== "string");
 const url = `http://127.0.0.1:${address.port}/`;
 
-async function waitForStopped() {
-  const deadline = Date.now() + 5_000;
-  while ((await runtime.status()).running) {
-    assert.ok(Date.now() < deadline, "idle Chrome did not close within 5 seconds");
-    await delay(50);
-  }
-}
-
 async function evaluate(page: string, expression: string) {
   const result = await runtime.batch({ page, actions: [{ op: "evaluate", expression }] });
   assert.equal(result.ok, true);
@@ -40,50 +32,35 @@ async function evaluate(page: string, expression: string) {
 
 try {
   const first = await runtime.pageCreate({ alias: "app", url });
+  await runtime.pageAlias(first.id, "app", true);
   await evaluate("app", `(() => {
     localStorage.setItem("idle-test", "retained");
     document.cookie = "idle_test=retained; max-age=3600; path=/";
     document.querySelector("#draft").value = "unfinished form";
     return true;
   })()`);
-  await delay(600);
+  await delay(1500);
   assert.equal((await runtime.status()).running, true);
   assert.equal(await evaluate("app", 'document.querySelector("#draft").value'), "unfinished form");
   console.log("PASS: business page and unfinished form survive idle time");
 
-  const blank = await runtime.pageCreate({ alias: "blank" });
-  await runtime.pageClose(first.id);
-  // The default startup page and this explicit page are both empty about:blank.
-  await waitForStopped();
+  assert.equal((await runtime.status()).pages.length, 1);
+  await runtime.pageCreate({ alias: "blank" });
+  await evaluate("app", 'document.querySelector("#draft").value');
+  await delay(1800);
+  assert.ok((await runtime.status()).pages.some((page) => page.id === first.id));
   assert.ok((await stat(process.env.BROWSER_CONTROL_PROFILE)).isDirectory());
-  console.log("PASS: empty browser is recycled without deleting its profile");
-
-  const second = await runtime.pageCreate({ alias: "app", url });
-  assert.notEqual(second.id, first.id);
-  assert.ok(!(await runtime.pageList()).some((page) => page.id === blank.id));
   assert.deepEqual(await evaluate("app", '({ stored: localStorage.getItem("idle-test"), cookie: document.cookie })'), {
     stored: "retained", cookie: "idle_test=retained",
   });
-  console.log("PASS: next browser call restarts Chrome and retains persistent site data");
-
-  const content = await runtime.pageCreate({ alias: "content" });
-  await evaluate(content.id, 'document.body.innerHTML = \'<textarea>unsaved</textarea>\'');
-  await runtime.pageClose(second.id);
-  await delay(600);
-  assert.equal((await runtime.status()).running, true);
-  assert.equal(await evaluate(content.id, 'document.querySelector("textarea").value'), "unsaved");
-  console.log("PASS: about:blank with injected content is preserved");
-
-  for (const page of await runtime.pageList()) await runtime.pageClose(page.id);
-  await waitForStopped();
-  console.log("PASS: browser with no pages is also recycled");
+  console.log("PASS: idle tab pruning preserves Chrome and persistent site data");
   await runtime.shutdown();
 
   disabledRuntime = new BrowserRuntime(0);
   await disabledRuntime.pageCreate({});
   await delay(600);
   assert.equal((await disabledRuntime.status()).running, true);
-  console.log("PASS: setting timeout to zero disables recycling");
+  console.log("PASS: setting timeout to zero disables pruning");
 } finally {
   if (disabledRuntime) await disabledRuntime.shutdown();
   await runtime.shutdown();

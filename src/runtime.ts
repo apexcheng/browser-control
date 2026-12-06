@@ -48,22 +48,20 @@ export class BrowserRuntime {
   private readonly mutatingPages = new Set<string>();
   private contextMutation = false;
   private activeOperations = 0;
-  private lastActivityAt = Date.now();
+  private readonly pageActivity = new WeakMap<Page, number>();
+  private readonly protectedPages = new WeakSet<Page>();
   private activityGeneration = 0;
   private readonly activityPages = new WeakSet<Page>();
   private idleTimer?: NodeJS.Timeout;
   private idleMaintenance?: Promise<void>;
-  private idleClosingPage?: Page;
   private contextClosing?: Promise<void>;
   private releasingOwner?: Promise<void>;
   private shuttingDown = false;
 
-  constructor(
-    private readonly idleTimeoutMs = config.idleTimeoutMs,
-    private readonly idlePolicy = process.platform === "darwin" ? "keep-one" : "recycle-empty",
-  ) {}
+  constructor(private readonly idleTimeoutMs = config.idleTimeoutMs) {}
 
   async status() {
+    const livePages = new Map(this.context?.pages().map((page) => [this.pages.idFor(page), page]) ?? []);
     return {
       ok: true,
       running: Boolean(this.context),
@@ -73,7 +71,15 @@ export class BrowserRuntime {
       runtime_dir: config.runtimeDir,
       launch_count: this.launchCount,
       idle_timeout_ms: this.idleTimeoutMs,
-      pages: this.context ? await this.pages.list() : [],
+      pages: this.context ? (await this.pages.list()).flatMap((item) => {
+        const page = livePages.get(item.id);
+        if (!page || page.isClosed()) return [];
+        const lastActivity = this.pageActivity.get(page) ?? Date.now();
+        return [{ ...item, last_activity_at: new Date(lastActivity).toISOString(),
+          idle_ms: Math.max(0, Date.now() - lastActivity),
+          idle_protected: this.idleProtected(page),
+          busy: this.busyPages.has(item.id) || this.mutatingPages.has(item.id) || this.pendingVisualActions.has(item.id) }];
+      }) : [],
     };
   }
 
@@ -98,6 +104,7 @@ export class BrowserRuntime {
         return { ok: true, level, page: id, url: page.url() };
       } finally {
         this.mutatingPages.delete(id);
+        this.touchPage(page);
       }
     }
 
@@ -137,6 +144,7 @@ export class BrowserRuntime {
     try {
       if (alias) this.pages.alias(id, alias);
       if (url) await page.goto(url, { waitUntil: "domcontentloaded", timeout: config.navigationTimeoutMs });
+      this.touchPage(page);
       return { id, aliases: this.pages.aliasesFor(id), url: page.url() };
     } catch (error) {
       await page.close({ runBeforeUnload: false }).catch(() => undefined);
@@ -160,12 +168,17 @@ export class BrowserRuntime {
     }
   }
 
-  async pageAlias(pageRef: string, alias: string) {
-    return this.withBrowserActivity(() => this.pageAliasOperation(pageRef, alias));
+  async pageAlias(pageRef: string, alias: string, idleProtected?: boolean) {
+    return this.withBrowserActivity(() => this.pageAliasOperation(pageRef, alias, idleProtected));
   }
 
-  private async pageAliasOperation(pageRef: string, alias: string) {
-    return { ok: true, ...this.pages.alias(pageRef, alias) };
+  private async pageAliasOperation(pageRef: string, alias: string, idleProtected?: boolean) {
+    const result = this.pages.alias(pageRef, alias);
+    const { page } = this.pages.resolve(result.page);
+    if (idleProtected === true) this.protectedPages.add(page);
+    if (idleProtected === false) this.protectedPages.delete(page);
+    this.touchPage(page);
+    return { ok: true, ...result, idle_protected: this.idleProtected(page) };
   }
 
   async clipboardRead(mode: "system" | "browser", pageRef?: string, grantPermission = false) {
@@ -203,6 +216,7 @@ export class BrowserRuntime {
     this.assertNoContextMutation();
     const selected = await this.requirePage(input.page);
     this.beginBatch(selected.id);
+    this.touchPage(selected.page);
     try {
     const totalTimeout = input.timeout_ms ?? config.batchTimeoutMs;
     const defaultActionTimeout = input.action_timeout_ms ?? config.actionTimeoutMs;
@@ -228,7 +242,10 @@ export class BrowserRuntime {
           const pending = this.runAction(selected.id, selected.page, action, timeout, controller.signal);
           this.pendingVisualActions.set(selected.id, pending);
           void pending.finally(() => {
-            if (this.pendingVisualActions.get(selected.id) === pending) this.pendingVisualActions.delete(selected.id);
+            if (this.pendingVisualActions.get(selected.id) === pending) {
+              this.pendingVisualActions.delete(selected.id);
+              this.touchPage(selected.page);
+            }
           }).catch(() => undefined);
           try {
             value = await withTimeout(pending, timeout, `visual_inspect timed out after ${timeout}ms`);
@@ -288,6 +305,7 @@ export class BrowserRuntime {
     return output;
     } finally {
       this.busyPages.delete(selected.id);
+      this.touchPage(selected.page);
     }
   }
 
@@ -325,25 +343,50 @@ export class BrowserRuntime {
 
   private noteActivity() {
     this.activityGeneration += 1;
-    this.lastActivityAt = Date.now();
     this.scheduleIdleCheck();
+  }
+
+  private touchPage(page: Page) {
+    this.pageActivity.set(page, Date.now());
+    this.scheduleIdleCheck();
+  }
+
+  private idleProtected(page: Page) {
+    if (this.protectedPages.has(page)) return true;
+    // Common authentication routes are protected even before an Agent pins them.
+    try {
+      const url = new URL(page.url());
+      return /^(auth|login|accounts|passport)\./i.test(url.hostname)
+        || /(?:^|\/)(?:login|log-in|signin|sign-in|oauth2?|authorize|captcha|passport|sso)(?:[\/._-]|$)/i.test(url.pathname);
+    } catch { return false; }
+  }
+
+  private canPrune(page: Page) {
+    const id = this.pages.idFor(page);
+    return !page.isClosed() && !this.idleProtected(page)
+      && (!id || (!this.busyPages.has(id) && !this.mutatingPages.has(id) && !this.pendingVisualActions.has(id)));
   }
 
   private scheduleIdleCheck(minDelayMs = 1) {
     this.clearIdleTimer();
     if (!(this.idleTimeoutMs > 0) || this.shuttingDown || !this.context
-      || this.activeOperations > 0 || this.idleMaintenance) return;
-    const remaining = Math.max(minDelayMs, this.idleTimeoutMs - (Date.now() - this.lastActivityAt));
+      || this.contextMutation || this.activeOperations > this.busyPages.size || this.idleMaintenance) return;
+    const pages = this.context.pages().filter((page) => !page.isClosed());
+    if (pages.length < 2) return;
+    const deadlines = pages.filter((page) => this.canPrune(page))
+      .map((page) => (this.pageActivity.get(page) ?? Date.now()) + this.idleTimeoutMs);
+    if (deadlines.length === 0) return;
+    const remaining = Math.max(minDelayMs, Math.min(...deadlines) - Date.now());
     this.idleTimer = setTimeout(() => {
       this.idleTimer = undefined;
       const maintenance = this.maintainIdleBrowser();
       this.idleMaintenance = maintenance;
       void maintenance.catch(() => {
-        console.warn("Idle browser maintenance could not finish");
+        console.warn("Idle page maintenance could not finish");
       }).finally(() => {
         this.idleMaintenance = undefined;
-        // A no-op or blocked sweep must not immediately retry an expired deadline.
-        this.scheduleIdleCheck(this.idleTimeoutMs);
+        // Retry blocked/failed closes without a tight loop.
+        this.scheduleIdleCheck(Math.min(1000, this.idleTimeoutMs));
       });
     }, remaining);
     this.idleTimer.unref();
@@ -351,55 +394,24 @@ export class BrowserRuntime {
 
   private async maintainIdleBrowser() {
     const context = this.context;
-    const activityAt = this.lastActivityAt;
     const generation = this.activityGeneration;
-    if (!context || this.activeOperations > 0 || this.launching || this.contextMutation
-      || this.busyPages.size > 0 || this.mutatingPages.size > 0 || this.pendingVisualActions.size > 0
-      || Date.now() - activityAt < this.idleTimeoutMs) return;
-
-    if (this.idlePolicy === "recycle-empty") {
-      // Preserve the existing empty-context policy on other platforms.
-      const pages = context.pages();
-      if (pages.some((page) => page.url() !== "about:blank")) return;
-      const empty = await withTimeout(Promise.all(pages.map((page) => page.evaluate(() => (
-        document.head.children.length === 0
-        && [...document.body.childNodes].every((node) => (
-          node.nodeType === Node.TEXT_NODE && !node.textContent?.trim()
-        ))
-      )))), 1_000, "Blank-page check timed out");
-      if (empty.some((value) => !value) || this.activeOperations > 0
-        || this.activityGeneration !== generation || this.context !== context
-        || context.pages().length !== pages.length
-        || pages.some((page) => page.isClosed() || page.url() !== "about:blank")) return;
-      this.beginContextMutation("idle recycling");
+    if (!context || this.launching || this.contextMutation || this.activeOperations > this.busyPages.size) return;
+    const pages = context.pages().filter((page) => !page.isClosed())
+      .sort((a, b) => (this.pageActivity.get(a) ?? Date.now()) - (this.pageActivity.get(b) ?? Date.now())
+        || Number(a.url() !== "about:blank") - Number(b.url() !== "about:blank"));
+    for (const page of pages) {
+      if (this.activityGeneration !== generation || this.context !== context
+        || this.contextMutation || this.activeOperations > this.busyPages.size
+        || context.pages().filter((p) => !p.isClosed()).length <= 1) break;
+      if (!this.canPrune(page) || Date.now() - (this.pageActivity.get(page) ?? Date.now()) < this.idleTimeoutMs) continue;
+      const id = this.pages.idFor(page);
+      if (id) this.beginPageMutation(id);
       try {
-        await this.stopContext();
-        console.log("Idle dedicated browser closed; persistent profile retained");
+        await page.close({ runBeforeUnload: false });
+        console.log(`Idle page closed: ${id ?? "unregistered"}`);
       } finally {
-        this.contextMutation = false;
+        if (id) this.mutatingPages.delete(id);
       }
-      return;
-    }
-
-    const pages = context.pages().filter((page) => !page.isClosed());
-    if (pages.length < 2) return;
-    // Keep an original business page when possible, not Chrome's initial blank tab.
-    const retained = pages.find((page) => page.url() !== "about:blank") ?? pages[0];
-    this.beginContextMutation("idle tab cleanup");
-    try {
-      for (const page of pages) {
-        if (this.activeOperations > 0 || this.activityGeneration !== generation
-          || this.context !== context || retained.isClosed()) break;
-        if (page === retained || page.isClosed()) continue;
-        this.idleClosingPage = page;
-        try {
-          await page.close({ runBeforeUnload: false });
-        } finally {
-          this.idleClosingPage = undefined;
-        }
-      }
-    } finally {
-      this.contextMutation = false;
     }
   }
 
@@ -463,10 +475,7 @@ export class BrowserRuntime {
       this.pages.reset();
       this.diagnostics.reset();
       for (const page of context.pages()) this.attachPage(page);
-      context.on("page", (page) => {
-        this.attachPage(page);
-        this.noteActivity();
-      });
+      context.on("page", (page) => this.attachPage(page));
       context.once("close", () => {
         if (this.context === context) this.context = undefined;
         this.pages.reset();
@@ -485,10 +494,11 @@ export class BrowserRuntime {
     this.diagnostics.attach(page, id);
     if (!this.activityPages.has(page)) {
       this.activityPages.add(page);
-      page.on("framenavigated", () => this.noteActivity());
-      page.once("close", () => {
-        if (this.idleClosingPage !== page) this.noteActivity();
+      this.touchPage(page);
+      page.on("framenavigated", (frame) => {
+        if (frame === page.mainFrame()) this.touchPage(page);
       });
+      page.once("close", () => this.scheduleIdleCheck());
     }
     return id;
   }
@@ -497,7 +507,9 @@ export class BrowserRuntime {
     const context = await this.ensureContext();
     this.pages.reconcile(context.pages());
     if (context.pages().length === 0) this.attachPage(await context.newPage());
-    return this.pages.resolve(ref);
+    const selected = this.pages.resolve(ref);
+    this.touchPage(selected.page);
+    return selected;
   }
 
   private locator(page: Page, spec: LocatorSpec, frame?: string): Locator {

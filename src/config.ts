@@ -1,8 +1,7 @@
 import os from "node:os";
 import path from "node:path";
 
-const defaultIdleMinutes = process.platform === "darwin" ? 60 : 30;
-const idleTimeoutMs = Number(process.env.BROWSER_CONTROL_IDLE_TIMEOUT_MS ?? defaultIdleMinutes * 60_000);
+const idleTimeoutMs = Number(process.env.BROWSER_CONTROL_IDLE_TIMEOUT_MS ?? 30 * 60_000);
 
 const rootDir = process.env.BROWSER_CONTROL_HOME ?? path.join(os.homedir(), "browser-control");
 

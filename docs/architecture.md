@@ -24,30 +24,28 @@ No CDP endpoint is part of P1. The runtime does not connect or reconnect per act
 
 ## Idle lifecycle
 
-`BROWSER_CONTROL_IDLE_TIMEOUT_MS` defaults to 60 minutes on macOS and 30 minutes elsewhere; zero, negative, invalid, or values above
-`2147483647` disable recycling. Browser operations count as active from entry through
-completion, including lazy launch and page creation, not only `browser_batch`.
-Status/health probes neither launch Chrome nor extend the idle deadline. Page
-open, navigation and close events extend the deadline.
+`BROWSER_CONTROL_IDLE_TIMEOUT_MS` defaults to 30 minutes on Windows and macOS.
+Zero, negative, invalid, or values above `2147483647` disable maintenance.
+A per-page timestamp is initialized at attachment and refreshed by targeted
+operations, main-frame navigation, and completion of a batch. Status and page
+list probes, iframe navigation and unrelated page operations do not refresh it.
 
-On macOS, the single runtime timer trims excess tabs without closing or restarting
-the context. It keeps the existing first nonblank page, falling back to the first
-existing blank page. Zero or one pages require no action. The retained page is
-never reloaded. The runtime serializes tab closes with browser operations and checks
-for new activity between closures. This does not detect per-tab manual use or
-preserve unsaved state in a closed tab.
+A single scheduler evaluates individual deadlines. Idle, unprotected pages are
+closed oldest first while at least one page remains; it does not close or
+restart the persistent context. Running batches, pending visual actions and
+page mutations protect their target page, but do not extend other deadlines.
+Untargeted lifecycle operations and page resolution are serialized with cleanup;
+a new request waits for an in-progress close and interrupts remaining closes.
+The scheduler rechecks page eligibility and the remaining page count before
+each close.
 
-On other platforms, only a context with no pages or exclusively empty `about:blank` pages
-can close. Other URLs are preserved without site-specific heuristics. Blank pages
-with DOM content are also preserved; a bounded check failure keeps Chrome open and
-retries after the configured delay. Eligibility is checked again after asynchronous
-inspection so a new request or navigation prevents stale decisions.
-
-A request arriving during graceful close waits before accessing the context. The
-controller remains alive, profile ownership is released before lazy relaunch, and
-persistent profile data is never removed. No automatic hard reset or process kill
-is used. Blank-page ids/aliases do not survive recycling. Persistent site data can
-survive relaunch; unsaved page state is not promised to survive a context close.
+Common authentication routes are protected until navigation leaves them.
+`page_alias` accepts optional `idle_protected` to pin or release a page for
+manual login or other interactive work; pins are in-memory and explicit release
+restarts that page's timer. The runtime does not infer arbitrary manual input or
+unsaved form state. Status exposes the deadline inputs and protection/busy flags.
+Closed pages lose their IDs, aliases and potentially unsaved state. Chrome
+cookies and other persistent profile data remain intact.
 
 ## Stable pages
 

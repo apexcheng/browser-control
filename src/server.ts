@@ -57,8 +57,8 @@ function createMcpServer() {
 
   server.registerTool("page_alias", {
     description: "Assign a stable alias to a page",
-    inputSchema: { page: z.string(), alias: z.string() },
-  }, async (args) => toolResult(await runtime.pageAlias(args.page, args.alias)));
+    inputSchema: { page: z.string(), alias: z.string(), idle_protected: z.boolean().optional() },
+  }, async (args) => toolResult(await runtime.pageAlias(args.page, args.alias, args.idle_protected)));
 
   server.registerTool("browser_batch", {
     description: "Run bounded Playwright primitives in-process in one MCP round trip",

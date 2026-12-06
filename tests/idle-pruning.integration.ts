@@ -13,8 +13,8 @@ process.env.BROWSER_CONTROL_RUNTIME_DIR = path.join(root, "runtime");
 process.env.BROWSER_CONTROL_ARTIFACT_DIR = path.join(root, "artifacts");
 process.env.BROWSER_CONTROL_HEADLESS = process.env.BROWSER_CONTROL_TEST_HEADLESS ?? "1";
 const { BrowserRuntime } = await import("../src/runtime.js");
-const idleMs = 800;
-const runtime = new BrowserRuntime(idleMs, "keep-one");
+const idleMs = 2000;
+const runtime = new BrowserRuntime(idleMs);
 const server = http.createServer((_req, res) => {
   res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
   res.end('<!doctype html><title>Isolated tab cleanup</title><textarea id="draft"></textarea>');
@@ -34,7 +34,9 @@ try {
   await delay(2 * idleMs);
   assert.equal((await runtime.status()).launch_count, 0);
   const retained = await runtime.pageCreate({ alias: "keep", url });
+  await runtime.pageAlias(retained.id, "keep", true);
   const extra = await runtime.pageCreate({ alias: "extra", url });
+  await runtime.pageAlias(extra.id, "extra", true);
   await runtime.pageCreate({ alias: "blank" });
   await evaluate(retained.id, `(() => {
     sessionStorage.setItem("idle-test", "retained");
@@ -42,8 +44,9 @@ try {
     document.querySelector("#draft").value = "unfinished form";
     return true;
   })()`);
-  const batch = evaluate(extra.id, `new Promise(resolve => setTimeout(() => resolve("finished"), 1500))`);
-  await delay(1000);
+  await runtime.pageAlias(extra.id, "extra", false);
+  const batch = evaluate(extra.id, `new Promise(resolve => setTimeout(() => resolve("finished"), 3500))`);
+  await delay(2600);
   assert.ok((await runtime.status()).pages.some(({ id }) => id === extra.id), "active batch's tab was closed");
   assert.equal(await batch, "finished");
   assert.ok((await runtime.status()).pages.some(({ id }) => id === extra.id));
@@ -65,6 +68,7 @@ try {
   })`), { stored: "retained", cookie: "idle_test=retained", draft: "unfinished form" });
   console.log("PASS: active batch survives; idle cleanup retains the original page, alias, draft and one Chrome launch");
 
+  await runtime.pageAlias(retained.id, "keep", false);
   await runtime.pageClose(retained.id);
   await delay(2 * idleMs);
   status = await runtime.status();
