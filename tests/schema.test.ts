@@ -66,3 +66,16 @@ function fakePage(url: string) {
     close: () => { closed = true; events.emit("close"); },
   };
 }
+
+test("an unresponsive tab title cannot block page discovery", async () => {
+  const registry = new PageRegistry();
+  const stalled = fakePage("https://one.example/");
+  stalled.page.title = () => new Promise<string>(() => {});
+  const healthy = fakePage("https://two.example/");
+  registry.register(stalled.page);
+  registry.register(healthy.page);
+  const result = await registry.list();
+  assert.equal(result.length, 2);
+  assert.equal(result[0].title, "");
+  assert.equal(result[1].title, "https://two.example/");
+});

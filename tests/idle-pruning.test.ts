@@ -108,3 +108,21 @@ test("a new request interrupts remaining closes", async (t) => {
   assert.equal(started, true);
   assert.deepEqual(closed, ["https://example.test/closing"]);
 });
+
+test("stalled idle close returns a bounded error without overlapping lifecycle operations", async (t) => {
+  const { runtime, pages, closed } = setup(t, ["https://example.test/stalled", "https://example.test/keep"]);
+  let finish!: () => void;
+  pages[0].close = () => new Promise<void>((resolve) => {
+    finish = () => { closed.push(pages[0].url()); resolve(); };
+  });
+  t.mock.timers.tick(idleMs);
+  await flush();
+  runtime.batchOperation = async () => assert.fail("must not overlap the pending close");
+  const request = assert.rejects(runtime.batch({ actions: [] }), /Idle page close is still pending/);
+  t.mock.timers.tick(5000);
+  await flush();
+  await request;
+  finish();
+  await flush();
+  assert.deepEqual(closed, ["https://example.test/stalled"]);
+});

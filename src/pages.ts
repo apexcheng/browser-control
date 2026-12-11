@@ -60,14 +60,20 @@ export class PageRegistry {
   }
 
   async list() {
-    const result = [];
-    for (const [id, page] of this.pages) {
-      if (page.isClosed()) continue;
-      let title = "";
-      try { title = await page.title(); } catch { /* navigating */ }
-      result.push({ id, aliases: this.aliasesFor(id), url: page.url(), title });
-    }
-    return result;
+    // Titles are optional metadata. A stalled renderer must not block status
+    // or the discovery of other tabs.
+    return Promise.all([...this.pages.entries()].filter(([, page]) => !page.isClosed())
+      .map(async ([id, page]) => {
+        let timer: NodeJS.Timeout | undefined;
+        let title = "";
+        try {
+          title = await Promise.race([page.title(), new Promise<string>((resolve) => {
+            timer = setTimeout(() => resolve(""), 1000);
+          })]);
+        } catch { /* navigating or unavailable */ }
+        finally { if (timer) clearTimeout(timer); }
+        return { id, aliases: this.aliasesFor(id), url: page.url(), title };
+      }));
   }
 
   private remove(id: string) {

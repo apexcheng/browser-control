@@ -328,7 +328,8 @@ export class BrowserRuntime {
     this.noteActivity();
     try {
       // A request waits for the in-progress idle cleanup and interrupts any remaining tab closes.
-      if (this.idleMaintenance) await this.idleMaintenance.catch(() => undefined);
+      if (this.idleMaintenance) await withTimeout(this.idleMaintenance.catch(() => undefined),
+        5000, "Idle page close is still pending; browser operation cannot proceed safely");
       return await operation();
     } finally {
       this.activeOperations -= 1;
